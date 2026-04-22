@@ -1,0 +1,71 @@
+name: vetter
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+concurrency:
+  group: vetter-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      pull-requests: write
+
+    env:
+      APP_PORT: 8000
+      DASHBOARD_USER: supabase
+      DASHBOARD_PASS: this_password_is_insecure_and_should_be_updated
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure env
+        working-directory: docker
+        run: cp .env.example .env
+
+      - name: Pull images
+        working-directory: docker
+        run: docker compose pull
+
+      - name: Start stack
+        working-directory: docker
+        run: docker compose up -d
+
+      - name: Wait for Kong (Studio entry point)
+        run: |
+          # kong fronts studio on :8000 with basic auth, so we expect 401
+          # from an unauthenticated request once it's up.
+          for i in $(seq 1 180); do
+            code=$(curl -s -o /dev/null -w "%{http_code}" "http://localhost:$APP_PORT" || true)
+            if [ "$code" = "401" ] || [ "$code" = "200" ]; then
+              echo "kong ready (HTTP $code)"; exit 0
+            fi
+            sleep 2
+          done
+          echo "kong did not come up" >&2
+          (cd docker && docker compose ps) >&2
+          (cd docker && docker compose logs --tail=120) >&2
+          exit 1
+
+      - uses: nithinkrishnamurthi/vetter/action@main
+        with:
+          api-key: ${{ secrets.VETTER_API_KEY }}
+          api-base: ${{ vars.VETTER_API_BASE }}
+          app-url: http://localhost:8000
+
+      - name: Upload stack logs
+        if: always()
+        working-directory: docker
+        run: docker compose logs --no-color > stack.log || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: supabase-logs-${{ github.event.pull_request.number }}-${{ github.run_id }}
+          path: docker/stack.log
+          if-no-files-found: ignore
